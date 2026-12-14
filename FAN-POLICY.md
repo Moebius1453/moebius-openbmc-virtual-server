@@ -1,35 +1,48 @@
-# 临时部署虚拟x86风扇策略
+# x86 风扇控制策略构建与装载
 
-仅用于隔离热测试BMC。不是物理服务器风扇控制方案。原程序保留不覆盖；服务切换和回退均会短暂中断控制，必须在主机关机时经授权执行。
+默认 Witherspoon 风扇控制策略以 POWER 处理器的 `OccActive=true` 作为温控调速前提，在 x86 客体机上该属性始终为 `false`，导致风扇维持固定默认转速。本流程将该前提替换为真实 `pgood == 1`，构建独立二进制并在运行期装载到 BMC 内存盘，不改写原始固件分区与原版程序。
 
-## 统一实验入口
+## 策略修改与构建
 
-完整步骤见[REAL-LOAD.md](REAL-LOAD.md)。run-thermal-cycle.py支持--controller及--controller-sha256，在真实PowerGood为0时将已校验程序放入BMC内存，调用装载入口后再启动主机。原有供应商程序与watchdog配置保留。load-x86-fan-controller.sh已在实际BMC验证重复调用不重启相同运行程序。
+1. 生成适配策略：`scripts/prepare-x86-fan-policy.py` 读取原 `events.yaml`，仅将 `occ_active_speed_changes` 段内的两个 `OccActive=true` 条件替换为 `org.openbmc.control.Power` 的 `pgood == 1`（段名改为 `virtual_x86_powered_speed_changes`），其余事件与转速表保持不变。脚本不伪造或写入任何 OCC 属性。
+2. 编译控制器：`scripts/build-x86-fan-control.sh` 在既有 OpenBMC 构建容器内备份原 `events.yaml`、写入适配策略并触发 `phosphor-fan` 增量编译，退出时自动恢复原输入文件。产物输出至 `FAN_OUTPUT_DIR`（默认 `/work/artifacts/fan-x86/build-XXXXXXXX/`），包含 `phosphor-fan-control` 与 `SHA256SUMS`。
 
-2026-11-04真实CPU三阶段实验通过升温提速、撤载减速和正常关机。同日BMC重启后stage重新上传并启动控制器，check通过。日常使用--mode check、--mode stage和--mode cycle分别检查、装载与运行实验。下方2026-11-02记录保留为早期开发过程。
+在构建容器外使用前，建议先对产物执行 `strip` 并核对文件大小。未 strip 的二进制体积可达二十余 MiB，超出小容量 BMC 持久可写分区空间，不可直接写入持久分区。
 
-## 构建与变更范围
+## 内存装载与运行要求
 
-scripts/prepare-x86-fan-policy.py仅将occ_active_speed_changes中的两个OccActive=true前提改为真实PowerGood=1，其余事件保留。scripts/build-x86-fan-control.sh备份策略输入、使用既有recipe构建环境增量编译，退出时恢复输入文件。不会写OCC属性。
-
-## 临时部署
-
-产物可能含调试信息，必须先核大小及目标可用空间，不可直接塞入小容量BMC持久分区。当前实验使用/tmp内存盘；重启后程序及/run覆盖均消失。传输后必须比对SHA256。
-
-在隔离BMC内，经授权创建/run/systemd/system/phosphor-fan-control@0.service.d/virtual-x86-test.conf，内容为：
+运行期控制器统一存放在 BMC `/tmp` 内存盘，systemd 覆写放在 `/run/systemd/system/phosphor-fan-control@0.service.d/virtual-x86-managed.conf`：
 
 ```ini
 [Service]
 ExecStart=
-ExecStart=/tmp/phosphor-fan-control-x86-c3087235 --control
+ExecStart=/tmp/fan-x86-<sha256> --control
 ```
 
-随后daemon-reload并restart该服务。保留供应商unit及watchdog相关drop-in，不启停监测服务。程序路径中的哈希对应本次已验构建，其他构建需使用各自产物及准确路径。
+装载与切换由 `scripts/load-x86-fan-controller.sh` 完成，约束如下：
 
-回退时先正常关闭测试主机，确认PowerGood=0；单独授权后移除且仅移除此实验覆盖，daemon-reload并restart原服务。不要删除整个unit目录或供应商覆盖。
+- 必须满足 BMC 处于 `Ready` 状态且主机已断电（`pgood` 为 `i 0`）。
+- 仅接受位于 `/tmp/` 下的程序路径，并校验其 SHA256 与预期一致。
+- 保留原供应商 unit 及 watchdog 相关配置，不触动监测服务。
+- 若发现 `/run/systemd/system/phosphor-fan-control@0.service.d/virtual-x86-test.conf` 或内容不一致的现有覆写，拒绝覆盖并退出。
+- 若目标覆写已生效且 `phosphor-fan-control@0.service` 正在运行同一哈希的程序，直接返回 `Controller already active; no restart`，不重启服务。
 
-## 2026-11-02进度
+日常装载入口见 [REAL-LOAD.md](REAL-LOAD.md)：
 
-临时控制器SHA256 c30872354c5162468436c3a08535588d97130a00f526dcc183b1d128229ae1f7，服务active/running。开机后低温目标转速从10500降至6360 RPM，实际转速有惯性地趋于6360，证明原生控制程序已实际降速。手动高负载升温提速及撤载回落验收仍在进行，完整闭环尚未宣布通过。
+- 通过 `scripts/run-thermal-cycle.py --mode stage --controller <二进制路径> --controller-sha256 <SHA256>` 上传校验并触发装载，或在 `--mode cycle` 中于开机前自动完成。
+- 如需独立装载或配合启动等待重试，可调用 `scripts/stage-x86-fan-controller.py` 或 `scripts/wait-stage-x86-controller.py`（遇到退出码 75 时每 15 秒重试，默认最多 12 次）。
 
-一次误将24 MiB未strip程序写入约1.8 MiB持久区失败，留下1.5 MiB残缺文件；用户授权精确删除后可写区恢复54%使用率。完整程序暂存于/tmp并校验成功。此事故说明部署入口必须先核空间；正式打包尚未实现。
+由于 `/tmp` 与 `/run` 均在内存中，BMC 重启后控制器与覆写会清空，重启恢复后重新执行一次 `stage` 即可。
+
+## 回退
+
+1. 正常关闭 Debian 客体机，确认 BMC 内 `pgood` 返回 `i 0`。
+2. 仅删除实验覆写文件并重载原服务：
+
+```bash
+rm /run/systemd/system/phosphor-fan-control@0.service.d/virtual-x86-managed.conf
+systemctl daemon-reload
+systemctl restart phosphor-fan-control@0.service
+```
+
+不要删除整个 `phosphor-fan-control@0.service.d/` 目录或供应商自带的配置覆写。

@@ -1,31 +1,46 @@
-# Minimal thermal feedback experiment
+# Thermal Model and Feedback Architecture
 
-## Current result: real CPU cycle
+When `LAB_THERMAL=1` is set in the runtime container (`Dockerfile.thermal-runtime`), `src/lab_manager.py` runs `src/thermal_bridge.py` alongside the GPIO power bridge to connect guest CPU utilization, virtual temperature sensors, and fan tachometers into a closed feedback loop.
 
-On 2026-11-04 the real Debian CPU experiment completed 120 seconds each of idle, load and cooldown, with mean CPU utilization of 0.17%, 99.99% and 0.18%. Native BMC targets rose from about 5000 to 7200 RPM as the model heated; actual tach feedback followed. Removing CPU load cooled the model to about 36.5 degrees C and reduced targets to 6600 RPM. The guest then completed ACPI shutdown with exit 0, PowerGood 0 and chassis Off.
+## Overview
 
-The x86 policy generator replaces the POWER OCC activation prerequisite with actual PowerGood. Actual CPU samples are published by scripts/forward-guest-load.py. The complete workflow is documented in [REAL-LOAD.md](REAL-LOAD.md). Earlier investigation notes below describe the discovery sequence, not the current feature status.
+The loop spans three layers:
 
-## Earlier interface investigation
+1. Guest load sampling: `scripts/forward-guest-load.py` reads `/proc/stat` from the Debian guest over SSH and atomically updates `/lab/state/thermal-load.json`.
+2. Physical model and QEMU bridge: `src/thermal_bridge.py` steps `src/thermal_model.py` and updates the QEMU `TMP105` temperature sensor and `MAX31785` fan controller via QMP.
+3. OpenBMC control: OpenBMC reads the virtual `hwmon` devices and drives `phosphor-fan-control` fan target RPMs without overwriting any D-Bus sensor properties.
 
-The optional LAB_THERMAL=1 integration feeds a simple thermal model into the QEMU TMP105 temperature property. MAX31785 external feedback separates guest-commanded target RPM from externally calculated actual RPM. OpenBMC still reads the normal Linux hardware-monitoring path and retains fan protection. No sensor D-Bus property is overwritten.
+QEMU patches in `patches/qemu/` (`0001-max31785-honor-rpm-mode.patch`, `0002-max31785-status-fans-byte.patch`, `0003-max31785-external-fan-feedback.patch`) keep BMC-commanded target RPM (`fanN-target`) separate from externally supplied actual tach feedback (`fanN-actual`).
 
-## Historical evidence: 2026-11-02
+## Thermal Model and Bridge
 
-The third QEMU patch compiled on 2026-11-02. The resulting binary SHA256 is d9933c50969cbb300abdb30c100f5b9f0ab7416a25ff83be5f721db239236a97. A separate thermal image and independent state were created. Initial host-off samples show temperature 25 degrees C and actual RPM gradually following zero targets, demonstrating that the optional QOM interfaces and model update path execute. This does not prove temperature-triggered native fan regulation.
+`src/thermal_model.py` (`ThermalModel`) models four chassis fans and a single lumped chassis temperature:
 
-Historical status: the following paragraph describes the OCC-gated policy before the x86 adaptation described above.
+- Initial state: `ambient = 25.0` C, `temperature = 25.0` C, 4 fans at `10500.0` RPM.
+- Fan inertia: first-order lag with a 2.0-second time constant (`1 - exp(-dt / 2.0)`).
+- Airflow: `sum(rpm) / (4 * 10500.0)`.
+- Cooling rate: `0.008 + 0.032 * airflow`.
+- Heating rate: `0.30 + 1.20 * load` when `powered=True`, `0.0` when `powered=False`.
+- Temperature integration: relaxes exponentially toward `ambient + heating / cooling` with rate `cooling * dt`.
 
-The stock Witherspoon fan policy includes PCIe-temperature speed increases above 55 degrees C and decreases below 52 degrees C. A real manual-load test reached 55.562 degrees C through Linux hwmon while fan targets remained 10500 RPM. Both OCC objects exist but report OccActive=false; the compiled policy gates its temperature-control events on both being active. Thus service absence is not the observed cause: the POWER-specific activation prerequisite is incompatible with the x86 host. No OCC property was falsified. Load was restored to zero and the host completed ACPI shutdown with exit 0 and chassis Off. Native temperature-dependent fan regulation remains unproven. The installed controller exposes no configuration directory at the usual /etc or /usr/share phosphor-fan-control paths; a deliberate x86 policy adaptation is still needed.
+`src/thermal_bridge.py` (`ThermalBridge`) shares the manager's BMC QMP socket:
 
-## Model and input
+- Discovers `child<max31785>` and `child<tmp105>` under `/machine/unattached` and sets `external-fan-feedback=true` on `MAX31785`.
+- Steps when at least 1 second has elapsed since the previous update, clamping `dt` to at most 5 seconds.
+- Reads `fan0-target` through `fan3-target`, writes rounded `fan0-actual` through `fan3-actual`, and writes `temperature` in millidegrees Celsius.
+- Emits a `thermal_sample` JSON log line every 5 seconds containing `load_source`, `load`, `powered`, `temperature_c`, `target_rpm`, and `actual_rpm`.
 
-src/thermal_model.py uses first-order fan inertia and heating minus airflow-dependent cooling. Constants describe a demonstration model, not calibrated physical hardware. src/thermal_bridge.py discovers MAX31785 and TMP105 and runs inside the existing manager, avoiding a second client on its BMC QMP socket.
+## Load Input Contract
 
-While powered, state/thermal-load.json supplies numeric load between 0 and 1. The manual source supports controlled model experiments; guest-proc-stat supplies measured Debian CPU utilization. The host publishes received_at in its own clock domain. Guest samples older than five seconds use the explicitly labeled stale-guest-conservative source with load 1. Host-off input is zero.
+While `powered=True`, `ThermalBridge` reads `/lab/state/thermal-load.json`:
 
-Errors are logged as thermal_error. BMC RESET causes the manager to rediscover thermal devices and re-enable external fan feedback. After BMC startup, the stage mode reloads the x86 controller into memory; check validates readiness without powering on the host. These are explicit local operations, not a background recovery service.
+- `load`: numeric value in `[0, 1]`.
+- `source`: either `manual` or `guest-proc-stat`.
+- For `guest-proc-stat`, `received_at` must be within `[0, 5]` seconds of the host's `time.time()`. Missing, invalid, or stale samples fall back to `load = 1.0` with `load_source = "stale-guest-conservative"`.
+- While `powered=False`, the bridge forces `load = 0.0` (`load_source = "host-off"`).
 
-## Operating workflow
+## x86 Fan Policy and Reset Behavior
 
-Use [REAL-LOAD.md](REAL-LOAD.md) for check, stage and cycle commands. A BMC restart followed by fresh controller upload, activation and check completed successfully on 2026-11-04. Keep writable disks independent between instances and bind management ports to loopback. Fault injection and snapshot/live migration are separate engineering tasks.
+Stock Witherspoon fan control gates its temperature-based speed changes on `OccActive=true`, which stays `false` on an x86 host. To enable temperature-driven fan regulation, build and stage the `pgood == 1`-gated x86 controller as described in [FAN-POLICY.md](FAN-POLICY.md) and [REAL-LOAD.md](REAL-LOAD.md).
+
+Errors in `ThermalBridge.step` are logged as `thermal_error` without tearing down the manager loop. On a BMC QMP `RESET` event, `src/lab_manager.py` clears `ThermalBridge`'s cached device paths so `MAX31785` and `TMP105` are rediscovered and `external-fan-feedback` is re-enabled automatically. Because the staged x86 controller lives in `/tmp` and `/run`, re-run `scripts/run-thermal-cycle.py --mode stage` after a BMC restart.

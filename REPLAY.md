@@ -1,39 +1,53 @@
-# Independent integration replay
+# Independent Integration Replay
 
-This entry keeps an integration replay separate from an existing deployment. It does not replace the existing integration Compose file or update running containers.
+This workflow brings up an isolated full-system integration instance using an explicit image tag and a dedicated state directory, without modifying an existing deployment.
 
-## Requirements and data protection
+## Prerequisites
 
-Use Linux with Docker, Compose v2, KVM and qemu-img. Build the integration image with scripts/build-integration.sh and the exported two-patch QEMU artifact first. Set an explicit new image tag; do not move a live deployment tag during replay.
+The host requires Linux with Docker, Compose v2, KVM, and `qemu-img`.
 
-The input flash must be a pristine firmware artifact or a powered-off adapted test flash. Never copy a flash while its QEMU process is writing it. Use the original immutable Debian cloud image, not a live host.qcow2. The seed contains login configuration and belongs outside Git.
+Build the integration image first using `scripts/build-integration.sh` and the exported QEMU artifact directory:
 
-Prepare a previously nonexistent state directory:
+```bash
+bash scripts/build-integration.sh /path/to/qemu-artifacts my-openbmc-lab:replay
+```
+
+For thermal feedback experiments, build the thermal runtime images via `Dockerfile.thermal` and `Dockerfile.thermal-runtime` instead, and pass that image tag as `LAB_IMAGE`. Do not overwrite an image tag used by a running container.
+
+Input data rules:
+
+- Use a pristine firmware artifact or a powered-off adapted flash. Never copy a flash file while a QEMU process has it open.
+- Use an immutable Debian cloud base image, not a live `host.qcow2`.
+- Keep the cloud-init `seed.iso` outside Git.
+
+## Prepare Independent State
+
+Create a new state directory that does not already exist:
 
 ```bash
 bash scripts/prepare-replay-state.sh "$FIRMWARE" "$DEBIAN_BASE" "$SEED_ISO" "$REPLAY_STATE"
 ```
 
-The script copies the base and creates a new writable overlay. A failure leaves the new partial directory intact for inspection; it does not delete or overwrite existing data. The base copy must remain immutable while its overlay exists.
+The script copies the firmware flash, seed ISO, and Debian base image into `$REPLAY_STATE`, then creates a writable `debian/host.qcow2` overlay backed by `debian/base.qcow2`. Keep `debian/base.qcow2` unmodified while the overlay exists. If preparation fails, the partial directory is left in place for inspection without touching other directories.
 
-## Adapt a pristine BMC
+## Adapt a Pristine BMC
 
-A pristine flash must first boot in an isolated BMC instance using the same patched integration image. Copy scripts/, config/systemd/ and config/fan-monitor-single-tach.json into a temporary bundle inside that BMC. In the BMC, run:
+If `$FIRMWARE` is an unadapted OpenBMC image, boot it once in an isolated BMC-only container using the patched integration image before launching full integration. Copy `scripts/`, `config/systemd/`, and `config/fan-monitor-single-tach.json` into `/tmp/replay-bundle` inside the BMC and run:
 
-```bash
+```sh
 sh /tmp/replay-bundle/scripts/adapt_virtual_bmc.sh \
   /tmp/replay-bundle/config/fan-monitor-single-tach.json \
   /tmp/replay-bundle/scripts/bmc-soft-poweroff.sh \
   /tmp/replay-bundle
 ```
 
-The installer checks conflicts before installing its managed files, saves installation evidence under /var/lib/virtual-server-adaptation, and enables lifecycle services without restarting them. It is not a fully transactional installer. Unknown conflicting content is an error, not permission to overwrite it.
+`adapt_virtual_bmc.sh` performs pre-write conflict checks (aborting on unknown differing files), stores backups and runtime scripts under `/var/lib/virtual-server-adaptation`, installs `/etc/phosphor-fan-presence/monitor/config.json`, masks hardware-specific power units, installs the soft-poweroff override, and enables `virtual-server-restore-power-output.service` and `virtual-server-power-loss.service` without restarting active services.
 
-Stop that isolated BMC before using its adapted flash for full integration. Never start two QEMU processes on the same writable flash or host disk.
+Stop the isolated BMC container before starting full integration against that flash. Never attach two QEMU instances to the same writable flash or guest disk.
 
-## Start the independent full integration
+## Start Full Integration
 
-Set LAB_IMAGE to the image tag you built and LAB_STATE to the absolute independent state directory. Confirm the default loopback ports 2270, 2470 and 2271 are unused, or set BMC_SSH_PORT, BMC_HTTPS_PORT and HOST_SSH_PORT explicitly.
+`compose.replay.yaml` binds loopback ports `2270` (BMC SSH -> 2222), `2470` (BMC HTTPS -> 2443), and `2271` (host SSH -> 2223) by default, configurable via `BMC_SSH_PORT`, `BMC_HTTPS_PORT`, and `HOST_SSH_PORT`. Ensure the chosen ports are free, then start the stack:
 
 ```bash
 export KVM_GID=$(stat -c %g /dev/kvm)
@@ -41,14 +55,14 @@ export LAB_IMAGE LAB_STATE
 sudo --preserve-env=KVM_GID,LAB_IMAGE,LAB_STATE docker compose -f compose.replay.yaml up -d
 ```
 
-If you override ports, preserve those variables through sudo as well. Do not use this command to adopt a container created with docker run; inspect and stop the test instance first. No Docker socket, privileged mode or public QMP endpoint is needed.
+If you override any port variables, include them in `--preserve-env`. `compose.replay.yaml` does not require the Docker socket, `--privileged`, or a public QMP endpoint.
 
-Check BMC SSH, the persistent script hashes, both lifecycle services, native PowerGood and chassis state. Then request a native power transition and check actual Debian startup and shutdown. An HTTP success response is not proof that the host reached its final state.
+## Verification and Scope
 
-## Evidence and current limits
+After startup, verify:
 
-On 2026-11-02, a newly built integration image booted an independent copy of the original firmware. The three-argument installer completed twice with exit 0. Both services were enabled; explicitly starting them produced a successful oneshot and an active PowerLost listener. This proves first installation and repeat installation on real firmware, not only mocked tests.
+1. BMC SSH reachability (`Ready` state, `/var/lib/virtual-server-adaptation` scripts intact, and lifecycle services active).
+2. A power-on transition via D-Bus or Redfish brings the Debian guest to `systemctl is-system-running` (`running`).
+3. A graceful shutdown request sends ACPI powerdown, exits the guest cleanly with `code=0`, drops `pgood` to `0`, and sets chassis power state to `Off`. An HTTP 200 response from Redfish only confirms request acceptance, not guest completion.
 
-The subsequent full integration replay uses an independent Debian base copy, new overlay and adapted flash. The subsequent acceptance confirmed a changed BMC boot ID with all three script hashes preserved and both lifecycle services automatically active. The independent Debian guest reached systemd running through SSH. Native BMC shutdown produced an ACPI request, guest exit code 0, complete filesystem unmounting and Power down in the serial console, followed by PowerGood 0, chassis Off and a successful soft-poweroff service. First startup and graceful shutdown on the full replay passed; repeated cycling and broader failure recovery were not covered. The preparation script and Compose entry added alongside this work have not themselves been executed end to end; the accepted instance was launched with equivalent explicit docker run commands. The existing deployment had previously passed limited lifecycle and Redfish graceful-shutdown tests; those results must not be substituted for this new replay's results.
-
-The subsequent thermal integration completed a real Debian CPU idle/load/cooldown cycle and normal shutdown on 2026-11-04. BMC restart followed by controller stage and check also passed. Continue with [REAL-LOAD.md](REAL-LOAD.md) for the unified operating workflow. Host boot-complete reporting, SOL, host IPMI and comprehensive disconnect recovery are separate follow-up features.
+For staging the x86 fan controller and running CPU thermal cycles, continue with [REAL-LOAD.md](REAL-LOAD.md). SOL, host IPMI, fault injection, and snapshot/live migration are outside this replay scope.
